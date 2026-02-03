@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+pydub
+google-generativeai
+elevenlabs
+python-multipart
