@@ -2,6 +2,7 @@ import os
 import re
 import time
 import logging
+import requests
 
 from fastapi import FastAPI, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,6 +15,9 @@ logging.basicConfig(level=logging.INFO)
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 API_SECRET = os.getenv("API_SECRET", "SECRET123")
 
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID")
+
 FINE_TUNED_MODEL = os.getenv(
     "FINE_TUNED_MODEL",
     "ft:gpt-4o-mini-2024-07-18:time-lens:ramesses-voice-v2:def456ram"
@@ -21,6 +25,12 @@ FINE_TUNED_MODEL = os.getenv(
 
 if not OPENAI_API_KEY:
     raise Exception("OPENAI_API_KEY not found")
+
+if not ELEVENLABS_API_KEY:
+    raise Exception("ELEVENLABS_API_KEY not found")
+
+if not ELEVENLABS_VOICE_ID:
+    raise Exception("ELEVENLABS_VOICE_ID not found")
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 
@@ -37,8 +47,10 @@ app.add_middleware(
 user_last_request = {}
 MIN_INTERVAL = 0.5
 
+
 def normalize(text: str):
     return re.sub(r"\s+", " ", text.strip())
+
 
 def detect_lang_fallback(lang: str):
     valid = ["ar", "en", "de", "cn"]
@@ -53,6 +65,7 @@ def detect_lang_fallback(lang: str):
 
     return lang
 
+
 def get_lang_instruction(lang: str):
     if lang == "ar":
         return "أجب باللغة العربية فقط."
@@ -64,6 +77,7 @@ def get_lang_instruction(lang: str):
         return "只用中文回答。"
     return "Reply only in English."
 
+
 def extract_reply(gpt_response):
     reply = ""
 
@@ -73,6 +87,39 @@ def extract_reply(gpt_response):
                 reply += content.text
 
     return reply.strip()
+
+
+def generate_elevenlabs_voice(text: str):
+    url = (
+        f"https://api.elevenlabs.io/v1/text-to-speech/"
+        f"{ELEVENLABS_VOICE_ID}"
+        f"?output_format=mp3_44100_128"
+    )
+
+    headers = {
+        "xi-api-key": ELEVENLABS_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "audio/mpeg"
+    }
+
+    payload = {
+        "text": text,
+        "model_id": "eleven_multilingual_v2",
+        "voice_settings": {
+            "stability": 0.55,
+            "similarity_boost": 0.85,
+            "style": 0.25,
+            "use_speaker_boost": True
+        }
+    }
+
+    response = requests.post(url, headers=headers, json=payload, timeout=60)
+
+    if response.status_code != 200:
+        raise Exception(f"ElevenLabs Error: {response.status_code} - {response.text}")
+
+    return response.content
+
 
 @app.post("/ask")
 async def ask(
@@ -155,22 +202,22 @@ async def ask(
             reply = "لم أفهم السؤال."
 
         logging.info(f"MODEL USED: {FINE_TUNED_MODEL}")
-        logging.info(f"RAMSES: {reply}")
+        logging.info(f"RAMSES TEXT: {reply}")
 
-        speech = client.audio.speech.create(
-            model="gpt-4o-mini-tts",
-            voice="alloy",
-            input=reply
-        )
+        audio_bytes = generate_elevenlabs_voice(reply)
 
         return Response(
-            content=speech.read(),
-            media_type="audio/mpeg"
+            content=audio_bytes,
+            media_type="audio/mpeg",
+            headers={
+                "X-Answer-Text": reply[:500]
+            }
         )
 
     except Exception as e:
         logging.error("SERVER ERROR", exc_info=True)
         return JSONResponse(status_code=500, content={"error": str(e)})
+
 
 @app.post("/tts")
 async def tts(
@@ -187,14 +234,10 @@ async def tts(
         if not text:
             return JSONResponse(status_code=400, content={"error": "Empty text"})
 
-        speech = client.audio.speech.create(
-            model="gpt-4o-mini-tts",
-            voice="alloy",
-            input=text
-        )
+        audio_bytes = generate_elevenlabs_voice(text)
 
         return Response(
-            content=speech.read(),
+            content=audio_bytes,
             media_type="audio/mpeg"
         )
 
@@ -202,10 +245,13 @@ async def tts(
         logging.error("TTS ERROR", exc_info=True)
         return JSONResponse(status_code=500, content={"error": str(e)})
 
+
 @app.get("/")
 async def health():
     return {
         "status": "running",
-        "mode": "ramesses_after_fine_tuning_voice",
-        "model": FINE_TUNED_MODEL
+        "mode": "ramesses_openai_finetuned_with_elevenlabs_voice",
+        "text_model": FINE_TUNED_MODEL,
+        "voice_provider": "ElevenLabs",
+        "voice_id_configured": bool(ELEVENLABS_VOICE_ID)
     }
